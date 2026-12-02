@@ -40,7 +40,7 @@ def score(q, r, gold_rows):
 
 
 def main():
-    args = sys.argv[1:]
+    args = " ".join(sys.argv[1:]).split()  # also accepts "q23 q24" passed as one argument
     questions = [json.loads(line) for line in open(agent.ROOT / "questions.jsonl")]
     agent.ensure_db()
     con = duckdb.connect(str(agent.DB), read_only=True)

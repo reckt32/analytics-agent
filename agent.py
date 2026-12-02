@@ -180,7 +180,7 @@ def run(question, client=None, echo=False):
     """Answer one question. Returns a result dict; never raises."""
     if client is None:
         from openai import OpenAI
-        client = OpenAI()
+        client = OpenAI(timeout=60)  # per call; the SDK also retries a failed call twice
     ensure_db()
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     log = Log(run_id, echo)

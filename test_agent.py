@@ -25,6 +25,14 @@ def plan(answerable=True, tables=("customer",), reason="ok"):
                                          "tables": list(tables), "steps": ["count rows"]})])
 
 
+def sql(text):
+    return reply(calls=[("run_sql", {"sql": text})])
+
+
+def finish(query_id):
+    return reply(calls=[("finish", {"answerable": True, "query_id": query_id, "summary": "x"})])
+
+
 class FakeClient:
     """Replays a fixed script of model replies and records what it was sent."""
 
@@ -38,13 +46,9 @@ class FakeClient:
         return self.script.pop(0)
 
 
-def run(script, variant="fixed"):
+def run(script):
     client = FakeClient(script)
-    agent.VARIANT = variant
-    try:
-        return agent.run("?", client), client
-    finally:
-        agent.VARIANT = "fixed"
+    return agent.run("?", client), client
 
 
 def events(r):
@@ -73,8 +77,7 @@ def test_plan_ends_unanswerable_question_in_one_model_call():
 
 
 def test_query_step_sees_only_the_chosen_tables():
-    r, client = run([plan(tables=("customer", "not_a_table")),
-                     reply(calls=[("finish", {"answerable": True, "sql": SQL, "summary": "ok"})])])
+    r, client = run([plan(tables=("customer", "not_a_table")), sql(SQL), finish(1)])
     prompt = client.sent[1]["messages"][1]["content"]
     assert "c_customer_sk BIGINT" in prompt and "1. count rows" in prompt
     assert "ss_ticket_number" not in prompt and "store_sales" in prompt  # name only
@@ -86,32 +89,30 @@ def test_loop_logs_every_call_and_cannot_change_data():
     r, _ = run([plan(),
                 reply(calls=[("run_sql", {"sql": "DROP TABLE customer"}),  # must be refused
                              ("run_sql", {"sql": SQL})]),
-                reply(calls=[("finish", {"answerable": True, "sql": SQL, "summary": "100000"})])])
-    assert r["error"] is None and r["rows"] == [[100000]], r
+                finish(1)])
+    assert r["error"] is None and r["sql"] == SQL and r["rows"] == [[100000]], r
     assert (r["tokens"]["input"], r["tokens"]["output"], r["steps"]) == (30, 15, 2)
     ev = events(r)
     assert [e["event"] for e in ev] == [
         "input", "tool_call", "llm_call", "plan", "llm_call", "tool_call", "tool_call",
         "llm_call", "tool_call", "final", "summary"]
-    assert "read-only" in ev[5]["output"]["error"] and ev[6]["output"]["rows"] == [[100000]]
+    assert "read-only" in ev[5]["output"]["error"] and ev[6]["output"]["query_id"] == 1
 
 
 def test_query_step_can_still_give_up_and_stops_at_the_step_limit():
     r, _ = run([plan(), reply(calls=[("finish", {"answerable": False, "summary": "no 2010"})])])
-    assert r["answerable"] is False and r["error"] is None
+    assert r["answerable"] is False and r["error"] is None and r["sql"] is None
     r, _ = run([plan()] + [reply("thinking")] * agent.MAX_STEPS)
     assert r["error"] and r["steps"] == agent.MAX_STEPS
 
 
-def test_validated_finish_needs_a_query_that_ran_and_returned_data():
-    def finish(qid):
-        return reply(calls=[("finish", {"answerable": True, "query_id": qid, "summary": "x"})])
+def test_finish_needs_a_query_that_ran_and_returned_data():
     r, _ = run([plan(),
-                finish(1),                                    # nothing has run yet
-                reply(calls=[("run_sql", {"sql": EMPTY})]),   # query 1: a single NULL
-                finish(1),                                    # no data is not an answer
-                reply(calls=[("run_sql", {"sql": SQL})]),     # query 2
-                finish("2")], "validated")
+                finish(1),      # nothing has run yet
+                sql(EMPTY),     # query 1: a single NULL
+                finish(1),      # no data is not an answer
+                sql(SQL),       # query 2
+                finish("2")])   # a text id is tolerated
     out = [e["output"] for e in events(r) if e["event"] == "tool_call" and e["tool"] != "load_schema"]
     assert "Run the final query first" in out[0]["error"]
     assert out[1]["query_id"] == 1 and out[1]["rows"] == [[None]]

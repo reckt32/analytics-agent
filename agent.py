@@ -8,6 +8,8 @@ How a run goes:
   2. Plan      one model call with no tools to wander with. It sees every table
                and column, says whether the question is answerable, and picks tables.
   3. Query     a tool loop (run_sql, finish) that sees only the picked tables.
+  4. Answer    finish must name a query the agent actually ran, and a result with
+               no data is not accepted as an answer.
 
 Every run writes logs/<run_id>.jsonl with the input, plan, each LLM and tool
 call, the final output, and the time and tokens spent.
@@ -38,14 +40,6 @@ MAX_ROWS_TO_MODEL = 20  # rows of any query result the model gets to see
 MAX_ROWS_FINAL = 1000   # rows kept for the final answer
 SQL_TIMEOUT_S = 30
 
-# EXPERIMENT (temporary): how the run may end.
-#   fixed      finish carries the final SQL text; the program runs it once at the end
-#   validated  finish names a query the agent already ran (query_id), and a result
-#              with no data is not accepted as an answer
-VARIANT = os.environ.get("AGENT_VARIANT", "fixed")
-if VARIANT not in ("fixed", "validated"):
-    sys.exit("unknown AGENT_VARIANT %r; use fixed or validated" % VARIANT)
-
 ROLE = "You answer business questions about a retail database (the TPC-DS dataset) stored in DuckDB. "
 SYSTEM_PLAN = (
     ROLE + "This is the complete schema: every table and every column. Decide whether the "
@@ -54,11 +48,9 @@ SYSTEM_PLAN = (
     "a sales channel, a kind of person) that no table or column records, it is not answerable.")
 SYSTEM_QUERY = (
     ROLE + "Use run_sql to run queries. Return exactly the columns the question asks for, in "
-    "the order asked. When you have the answer, call finish with "
-    + ("the query_id of the query that produces it. "
-       if VARIANT == "validated" else "the one SQL query that produces it. ")
-    + "If the database does not contain the data needed, call finish with answerable=false "
-    "and say why.")
+    "the order asked. When you have the answer, call finish with the query_id of the query "
+    "that produces it. If the database does not contain the data needed, call finish with "
+    "answerable=false and say why.")
 
 PLAN_TOOL = {"type": "function", "function": {
     "name": "submit_plan",
@@ -73,11 +65,6 @@ PLAN_TOOL = {"type": "function", "function": {
         "steps": {"type": "array", "items": {"type": "string"},
                   "description": "2 to 4 short steps. Empty if not answerable."}},
         "required": ["answerable", "reason", "tables", "steps"]}}}
-FINAL_QUERY = ({"query_id": {"type": "integer", "description":
-                             "query_id of the run_sql call whose result is the answer; "
-                             "omit if not answerable."}}
-               if VARIANT == "validated" else
-               {"sql": {"type": "string", "description": "Final query; omit if not answerable."}})
 TOOLS = [
     {"type": "function", "function": {
         "name": "run_sql",
@@ -88,9 +75,12 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "finish",
         "description": "Give the final answer and end the run.",
-        "parameters": {"type": "object", "properties": dict(
-            {"answerable": {"type": "boolean"}}, **FINAL_QUERY,
-            summary={"type": "string", "description": "One or two sentences for the user."}),
+        "parameters": {"type": "object", "properties": {
+            "answerable": {"type": "boolean"},
+            "query_id": {"type": "integer", "description":
+                         "query_id of the run_sql call whose result is the answer; "
+                         "omit if not answerable."},
+            "summary": {"type": "string", "description": "One or two sentences for the user."}},
             "required": ["answerable", "summary"]}}},
 ]
 
@@ -220,7 +210,7 @@ def run(question, client=None, echo=False):
 
     try:
         log.write("input", question=question, model=MODEL, system=SYSTEM_PLAN,
-                  version=version(), variant=VARIANT)
+                  version=version())
 
         # 1. Retrieve: the whole schema in one go, by the program. The model never has to
         #    hunt table by table, so "not found yet" cannot be confused with "not there".
@@ -275,15 +265,16 @@ def run(question, client=None, echo=False):
                     args = json.loads(c.function.arguments or "{}")
                     if c.function.name == "run_sql":
                         cols, rows, truncated = query(con, args["sql"], MAX_ROWS_TO_MODEL)
-                        out = {"columns": cols, "rows": rows, "truncated": truncated}
-                        if VARIANT == "validated":
-                            # ponytail: judged on the rows shown to the model (first 20);
-                            # check the full result if answers may start with NULL rows
-                            ran[len(ran) + 1] = (args["sql"], has_data(rows))
-                            out = dict(query_id=len(ran), **out)
+                        # ponytail: "has data" is judged on the rows shown to the model
+                        # (first 20); check the full result if answers may start with NULLs
+                        ran[len(ran) + 1] = (args["sql"], has_data(rows))
+                        out = {"query_id": len(ran), "columns": cols, "rows": rows,
+                               "truncated": truncated}
                     elif c.function.name != "finish":
                         out = {"error": "unknown tool: " + c.function.name}
-                    elif VARIANT == "validated" and args.get("answerable"):
+                    elif args.get("answerable"):
+                        # The answer must be a query that ran and returned data: an
+                        # untested final query once timed out and crashed a run.
                         qid = args.get("query_id")
                         qid = int(qid) if str(qid).isdigit() else None  # tolerate "2"
                         sql, with_data = ran.get(qid, (None, False))
@@ -299,8 +290,7 @@ def run(question, client=None, echo=False):
                             result.update(answerable=True, sql=sql, summary=args.get("summary", ""))
                             out, done = {"ok": True}, True
                     else:
-                        result.update(answerable=bool(args.get("answerable")),
-                                      sql=args.get("sql"), summary=args.get("summary", ""))
+                        result.update(answerable=False, summary=args.get("summary", ""))
                         out, done = {"ok": True}, True
                 except Exception as e:  # tool errors go back to the model, not up
                     out = {"error": "%s: %s" % (type(e).__name__, e)}
@@ -311,11 +301,9 @@ def run(question, client=None, echo=False):
 
         if not done:
             result["error"] = "no answer after %d steps" % MAX_STEPS
-        elif result["answerable"] and result["sql"]:
-            # Run the final query ourselves so the answer always matches the query.
-            result["columns"], result["rows"], _ = query(con, result["sql"], MAX_ROWS_FINAL)
         elif result["answerable"]:
-            result["error"] = "finish said answerable but gave no sql"
+            # Run the cited query again for the full result (the model saw 20 rows at most).
+            result["columns"], result["rows"], _ = query(con, result["sql"], MAX_ROWS_FINAL)
     except Exception as e:
         result["error"] = ("%s: %s" % (type(e).__name__, e))[:300]
     finally:

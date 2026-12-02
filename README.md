@@ -6,7 +6,7 @@ the question is not answerable.
 
 ## Run it
 
-Needs Python 3.9+ and an OpenAI key in `OPENAI_API_KEY`.
+Needs Python 3.9+ and an OpenAI key in `OPENAI_API_KEY` (or in a `.env` file).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
@@ -15,26 +15,24 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 The first run generates the dataset (about 15 seconds, 330 MB, no download).
+Run `agent.py` with no question for an interactive prompt.
 Set `OPENAI_MODEL` to change the model (default `gpt-4.1-mini`).
 
 ## How it works
 
 1. **Retrieve:** the program loads the whole schema (24 tables, 425 columns) in
    one query. No model call.
-2. **Plan:** one model call with no tools except `submit_plan`. It sees every
+2. **Plan:** one model call with no tool except `submit_plan`. It sees every
    table and column, says whether the question is answerable, and picks the
    tables it needs. A question the data cannot answer ends here.
 3. **Query:** the model sees only the picked tables' columns and calls tools
-   until it calls `finish`, for at most 12 turns.
-   - `run_sql`: read-only query, 30 second timeout, at most 20 rows shown to the model
-   - `finish`: the final query, or "not answerable"
-4. **Answer:** the program runs the final query itself, so the answer always
-   matches the query it reports.
-
-Phase 1 (git tag `phase1`) had no retrieve step: the model looked the schema up
-one table at a time with `list_tables` and `describe_table`. On questions the
-data cannot answer it kept looking until the step limit, because it never had a
-complete view. The logs for that are in `logs/`; `logstats.py` summarises them.
+   for at most 12 turns.
+   - `run_sql`: read-only query, 30 second timeout, at most 20 rows shown to
+     the model. Each successful query gets a `query_id`.
+   - `finish`: names the `query_id` whose result is the answer, or says "not
+     answerable".
+4. **Answer:** `finish` is refused unless that query ran in this run and
+   returned data. The program then runs it once more for the full result.
 
 ## Logs
 
@@ -51,16 +49,61 @@ Each run writes `logs/<run_id>.jsonl`, one JSON object per line:
 
 ## Scoring
 
-`questions.jsonl` holds 30 questions in four tiers (simple, join, derived, trap)
-with a gold query each; trap questions have none and expect "not answerable".
-`eval.py` runs them four at a time, compares result rows to gold (row order and
-column names ignored, numbers rounded to 2 decimals), and writes
-`logs/eval-<timestamp>.json`.
+`questions.jsonl` holds 30 questions: 22 answerable ones in three tiers (simple,
+join, derived) with a gold query each, and 8 "trap" questions the data cannot
+answer, which expect "not answerable". `eval.py` runs four at a time, compares
+result rows to gold (row order and column names ignored, numbers rounded to 2
+decimals), and writes `logs/eval-final-<timestamp>.json`.
 
 ```bash
 .venv/bin/python eval.py q02 q13        # only these questions
 .venv/bin/python eval.py all q23 q23    # every question, plus q23 twice more
-.venv/bin/python logstats.py            # per-variant summary of every eval report
+.venv/bin/python logstats.py            # summary of every eval report in logs/
 .venv/bin/python eval.py --check-gold   # run the gold queries, no model calls
 .venv/bin/python test_agent.py          # offline checks, no API key needed
 ```
+
+## What changed after reading the logs
+
+Every number below comes from `logs/` and can be reprinted with `logstats.py`.
+Each design ran the same 46 runs: the 22 answerable questions once and the 8
+trap questions three times. Each run's log records the commit that produced it.
+
+| | Phase 1 (`baseline`) | Bug fix (`fixed`) | Feature (`validated`) |
+|---|---|---|---|
+| Trap questions correct | 6 of 24 | 18 of 24 | 20 of 24 |
+| Runs that ended with no answer | 15 | 0 | 1 |
+| Repeated identical lookups | 84 | 0 | 0 |
+| Answerable questions correct | 21 of 22 | 21 of 22 | 21 of 22 |
+| Answers from a query never run | 5 of 25 | 7 of 28 | 0 of 25 |
+| Empty results given as answers | 0 | 2 | 0 |
+| Runs that crashed | 1 | 0 | 0 |
+| Tokens per trap run | 18,344 | 2,974 | 4,085 |
+| Tokens per answerable run | 3,456 | 4,436 | 4,343 |
+
+**Bug.** Phase 1 (git tag `phase1`) let the model look the schema up one table
+at a time. On questions the data cannot answer it kept looking until the step
+limit: in those runs it had seen 6 of the 24 tables on average, so it could not
+tell "not found yet" from "does not exist". Three fixes were tried and rejected
+because they changed nothing (reports `no_plan`, `prompt_rule`, `guard`). The
+fix is steps 1 and 2 above: one complete retrieval, then a decision with no
+lookup tool to wander with.
+
+**Feature.** With the bug fixed, 7 of 28 answers still came from a final query
+the agent had never run, and 2 were empty results. One such untested query had
+earlier timed out and crashed a run. Step 4 above closes that: the answer must
+be a query that ran and returned data.
+
+### Known limits
+
+- **Substitution.** Two trap questions still fail often: "mobile app" sales are
+  answered with web sales, and "sales employee" with a ticket number (7 of 18
+  correct across three runs of the new design).
+- **Blank keys.** One question (q16) was off by one in 3 of 10 runs: the query
+  uses `INTERSECT`, which treats two NULL customer ids as equal.
+- **Answer split over two queries.** The feature cost one run: the agent ran two
+  queries and named the first, so the answer lacked a column (q21).
+- **Empty is never an answer.** A question whose true answer is "no rows" is
+  reported as not answerable.
+- **Results vary between runs.** The same prompts scored 21 of 24 and 18 of 24
+  on trap questions in two runs, so small differences here are noise.

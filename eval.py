@@ -16,6 +16,7 @@ import duckdb
 import agent
 
 WORKERS = 4  # questions answered in parallel; each run has its own DB connection
+LABEL = "final"  # earlier reports in logs/ carry the name of the experiment variant they ran
 
 
 def norm(v):
@@ -58,7 +59,7 @@ def main():
         by_id = {q["id"]: q for q in questions}
         ids = [i for a in args for i in (list(by_id) if a == "all" else [a])]
         questions = [by_id[i] for i in ids]
-    print("variant %s, code %s, %d runs" % (agent.VARIANT, agent.version(), len(questions)))
+    print("code %s, %d runs" % (agent.version(), len(questions)))
     with ThreadPoolExecutor(WORKERS) as pool:
         results = list(pool.map(lambda q: agent.run(q["question"]), questions))
 
@@ -67,7 +68,7 @@ def main():
         ok, why = score(q, r, gold[q["id"]])
         passed += ok
         report.append({"id": q["id"], "tier": q["tier"], "pass": ok, "why": "" if ok else why,
-                       "variant": agent.VARIANT,
+                       "variant": LABEL,
                        "run_id": r["run_id"], "steps": r["steps"], "seconds": r["seconds"],
                        "input_tokens": r["tokens"]["input"], "output_tokens": r["tokens"]["output"],
                        "cached_tokens": r["tokens"].get("cached", 0)})
@@ -78,7 +79,7 @@ def main():
     print("\n%d/%d passed, %d input + %d output tokens" % (
         passed, len(report), sum(x["input_tokens"] for x in report),
         sum(x["output_tokens"] for x in report)))
-    out = agent.LOGS / ("eval-" + agent.VARIANT + "-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    out = agent.LOGS / ("eval-" + LABEL + "-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
     out.write_text(json.dumps(report, indent=1))
     print("report:", out)
 

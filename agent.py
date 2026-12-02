@@ -277,6 +277,8 @@ def run(question, client=None, echo=False):
                         cols, rows, truncated = query(con, args["sql"], MAX_ROWS_TO_MODEL)
                         out = {"columns": cols, "rows": rows, "truncated": truncated}
                         if VARIANT == "validated":
+                            # ponytail: judged on the rows shown to the model (first 20);
+                            # check the full result if answers may start with NULL rows
                             ran[len(ran) + 1] = (args["sql"], has_data(rows))
                             out = dict(query_id=len(ran), **out)
                     elif c.function.name != "finish":

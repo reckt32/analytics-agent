@@ -9,6 +9,7 @@ import agent
 from eval import same_rows
 
 agent.LOGS = Path(tempfile.mkdtemp())  # keep test runs out of the real logs folder
+SQL = "SELECT count(*) FROM customer"
 
 
 def reply(content=None, calls=()):
@@ -19,11 +20,33 @@ def reply(content=None, calls=()):
 
 
 class FakeClient:
-    """Replays a fixed script of model replies."""
+    """Replays a fixed script of model replies and records what it was sent."""
 
     def __init__(self, script):
         self.script = list(script)
-        self.chat = NS(completions=NS(create=lambda **kw: self.script.pop(0)))
+        self.sent = []
+        self.chat = NS(completions=NS(create=self.create))
+
+    def create(self, **kw):
+        self.sent.append(kw)
+        return self.script.pop(0)
+
+
+def run_as(variant, script, question="?"):
+    client = FakeClient(script)
+    agent.VARIANT = variant
+    try:
+        return agent.run(question, client), client
+    finally:
+        agent.VARIANT = "baseline"
+
+
+def events(r):
+    return [json.loads(line) for line in open(r["log"])]
+
+
+def tool_names(sent):
+    return [t["function"]["name"] for t in sent.get("tools", [])]
 
 
 def test_same_rows():
@@ -34,46 +57,61 @@ def test_same_rows():
 
 
 def test_loop_logs_and_answers():
-    sql = "SELECT count(*) FROM customer"
-    r = agent.run("How many customers?", FakeClient([
+    r, _ = run_as("baseline", [
         reply("1. count rows"),
         reply(calls=[("run_sql", {"sql": "DROP TABLE customer"}),  # must be refused
                      ("describe_table", {"table": "x; DROP TABLE item"})]),
-        reply(calls=[("finish", {"answerable": True, "sql": sql, "summary": "100000"})]),
-    ]))
+        reply(calls=[("finish", {"answerable": True, "sql": SQL, "summary": "100000"})]),
+    ], "How many customers?")
     assert r["error"] is None and r["rows"] == [[100000]], r
-    assert r["tokens"] == {"input": 30, "output": 15} and r["steps"] == 2
-    events = [json.loads(line) for line in open(r["log"])]
-    assert [e["event"] for e in events] == [
+    assert (r["tokens"]["input"], r["tokens"]["output"], r["steps"]) == (30, 15, 2)
+    ev = events(r)
+    assert [e["event"] for e in ev] == [
         "input", "llm_call", "plan", "llm_call", "tool_call", "tool_call",
         "llm_call", "tool_call", "final", "summary"]
-    assert "error" in events[4]["output"] and "error" in events[5]["output"]
+    assert "error" in ev[4]["output"] and "error" in ev[5]["output"]
 
 
 def test_not_answerable_and_step_limit():
-    r = agent.run("?", FakeClient([reply("plan"), reply(calls=[
-        ("finish", {"answerable": False, "summary": "no such data"})])]))
+    r, _ = run_as("baseline", [reply("plan"), reply(calls=[
+        ("finish", {"answerable": False, "summary": "no such data"})])])
     assert r["answerable"] is False and r["error"] is None
-    r = agent.run("?", FakeClient([reply("plan")] + [reply("thinking")] * agent.MAX_STEPS))
+    r, _ = run_as("baseline", [reply("plan")] + [reply("thinking")] * agent.MAX_STEPS)
     assert r["error"] and r["steps"] == agent.MAX_STEPS
 
 
-def test_guard_blocks_repeated_call():
-    sql = "SELECT count(*) FROM customer"
-    agent.VARIANT = "guard"
-    try:
-        r = agent.run("?", FakeClient([
-            reply("plan"),
-            reply(calls=[("describe_table", {"table": "store"})]),
-            reply(calls=[("describe_table", {"table": "store"}), ("run_sql", {"sql": sql})]),
-            reply(calls=[("finish", {"answerable": True, "sql": sql, "summary": "ok"})])]))
-    finally:
-        agent.VARIANT = "baseline"
-    calls = [json.loads(line) for line in open(r["log"])]
-    calls = [e for e in calls if e["event"] == "tool_call"]
-    assert "columns" in calls[0]["output"]            # first call runs
-    assert calls[1]["output"]["repeat_of_step"] == 1  # the repeat does not
-    assert calls[2]["output"]["rows"] == [[100000]] and r["rows"] == [[100000]]
+def test_upfront_puts_whole_schema_in_prompt_and_offers_no_schema_tools():
+    r, client = run_as("upfront", [reply("plan"), reply(calls=[
+        ("finish", {"answerable": True, "sql": SQL, "summary": "ok"})])])
+    system = client.sent[0]["messages"][0]["content"]
+    assert "ss_ticket_number BIGINT" in system and "w_warehouse_name" in system
+    assert tool_names(client.sent[1]) == ["run_sql", "finish"]
+    assert r["rows"] == [[100000]] and events(r)[1]["tool"] == "load_schema"
+
+
+def test_gate_ends_unanswerable_question_in_one_model_call():
+    r, client = run_as("gate", [reply(calls=[("submit_plan", {
+        "answerable": False, "reason": "no satisfaction data", "tables": [], "steps": []})])])
+    assert r["answerable"] is False and r["summary"] == "no satisfaction data"
+    assert r["error"] is None and r["steps"] == 0 and len(client.sent) == 1
+    assert tool_names(client.sent[0]) == ["submit_plan"]
+    assert "ss_ticket_number" in client.sent[0]["messages"][0]["content"]
+    assert [e["event"] for e in events(r)] == [
+        "input", "tool_call", "llm_call", "plan", "final", "summary"]
+
+
+def test_gate_query_step_sees_only_the_chosen_tables():
+    r, client = run_as("gate_strict", [
+        reply(calls=[("submit_plan", {"answerable": True, "reason": "customer table",
+                                      "tables": ["customer", "not_a_table"],
+                                      "steps": ["count rows"]})]),
+        reply(calls=[("finish", {"answerable": True, "sql": SQL, "summary": "ok"})])])
+    assert "similar-sounding" in client.sent[0]["messages"][0]["content"]
+    prompt = client.sent[1]["messages"][1]["content"]
+    assert "c_customer_sk BIGINT" in prompt and "1. count rows" in prompt
+    assert "ss_ticket_number" not in prompt and "store_sales" in prompt  # name only
+    assert tool_names(client.sent[1]) == ["run_sql", "finish"]
+    assert r["rows"] == [[100000]] and events(r)[3]["tables"] == ["customer", "not_a_table"]
 
 
 if __name__ == "__main__":

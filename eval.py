@@ -69,7 +69,8 @@ def main():
         report.append({"id": q["id"], "tier": q["tier"], "pass": ok, "why": "" if ok else why,
                        "variant": agent.VARIANT,
                        "run_id": r["run_id"], "steps": r["steps"], "seconds": r["seconds"],
-                       "input_tokens": r["tokens"]["input"], "output_tokens": r["tokens"]["output"]})
+                       "input_tokens": r["tokens"]["input"], "output_tokens": r["tokens"]["output"],
+                       "cached_tokens": r["tokens"].get("cached", 0)})
         print("%s %-4s %-8s %2d steps %6.1fs %7d tok  %s  %s" % (
             "PASS" if ok else "FAIL", q["id"], q["tier"], r["steps"], r["seconds"],
             r["tokens"]["input"] + r["tokens"]["output"], r["run_id"], "" if ok else why))

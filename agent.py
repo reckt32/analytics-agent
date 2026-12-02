@@ -3,9 +3,8 @@
 Outcome: given a business question about the TPC-DS dataset, return the answer
 and the SQL query that produced it, or say the question is not answerable.
 
-Phase 1 design: one plan call, then a single tool loop. Every run writes
-logs/<run_id>.jsonl with the input, plan, each LLM and tool call, the final
-output, and the time and tokens spent.
+Every run writes logs/<run_id>.jsonl with the input, plan, each LLM and tool
+call, the final output, and the time and tokens spent.
 """
 import json
 import os
@@ -29,33 +28,36 @@ DB = ROOT / "tpcds.duckdb"
 LOGS = ROOT / "logs"
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
 MAX_STEPS = 12          # LLM turns in the loop before we give up
-# EXPERIMENT (temporary): which candidate fix for the repeated-retrieval loop is on.
-# baseline | no_plan | prompt_rule | guard
-VARIANT = os.environ.get("AGENT_VARIANT", "baseline")
 MAX_ROWS_TO_MODEL = 20  # rows of any query result the model gets to see
 MAX_ROWS_FINAL = 1000   # rows kept for the final answer
 SQL_TIMEOUT_S = 30
 
-SYSTEM = """You answer business questions about a retail database (the TPC-DS \
-dataset) stored in DuckDB. Use the tools to inspect the schema and run SQL. \
-Return exactly the columns the question asks for, in the order asked. \
-When you have the answer, call finish with the one SQL query that produces it. \
-If the database does not contain the data needed, call finish with \
-answerable=false and say why."""
-if VARIANT == "prompt_rule":
-    SYSTEM += (" Never repeat a tool call you have already made in this run; its result is"
-               " still in the conversation. If the schema has no table or column for what"
-               " the question asks, call finish with answerable=false straight away.")
+# EXPERIMENT (temporary): which schema-retrieval design is on.
+#   baseline     Phase 1: the model looks the schema up one table at a time
+#   upfront      the complete schema is in the prompt; no schema tools
+#   gate         a tool-free plan step sees the complete schema, decides whether the
+#                question is answerable and picks tables; the query step sees only those
+#   gate_strict  gate, plus a rule against answering from a merely similar column
+VARIANT = os.environ.get("AGENT_VARIANT", "baseline")
 
-
-def version():
-    """Git commit of the code that produced a log, so every run can be traced to it."""
-    try:
-        out = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=str(ROOT),
-                             capture_output=True, text=True).stdout.strip()
-    except OSError:
-        out = ""
-    return out or "unknown"
+ROLE = "You answer business questions about a retail database (the TPC-DS dataset) stored in DuckDB. "
+ANSWER_RULES = ("Return exactly the columns the question asks for, in the order asked. "
+                "When you have the answer, call finish with the one SQL query that produces it. "
+                "If the database does not contain the data needed, call finish with "
+                "answerable=false and say why.")
+COMPLETE = "This is the complete schema: every table and every column."
+SYSTEM = ROLE + "Use the tools to inspect the schema and run SQL. " + ANSWER_RULES
+SYSTEM_UPFRONT = ROLE + COMPLETE + " Use run_sql to run queries. " + ANSWER_RULES
+SYSTEM_PLAN = (ROLE + COMPLETE + " Decide whether the question can be answered from it, "
+               "and if so which tables are needed. Call submit_plan.")
+SYSTEM_QUERY = ROLE + "Use run_sql to run queries. " + ANSWER_RULES
+STRICT = (" A similar-sounding column is not enough: if the question asks about something"
+          " (a measure, a sales channel, a kind of person) that no table or column records,"
+          " it is not answerable.")
+INSTRUCTIONS = {"baseline": SYSTEM, "upfront": SYSTEM_UPFRONT,
+                "gate": SYSTEM_PLAN, "gate_strict": SYSTEM_PLAN + STRICT}
+if VARIANT not in INSTRUCTIONS:
+    sys.exit("unknown AGENT_VARIANT %r; use one of %s" % (VARIANT, ", ".join(INSTRUCTIONS)))
 
 TOOLS = [
     {"type": "function", "function": {
@@ -82,6 +84,30 @@ TOOLS = [
             "summary": {"type": "string", "description": "One or two sentences for the user."}},
             "required": ["answerable", "summary"]}}},
 ]
+QUERY_TOOLS = TOOLS[2:]  # run_sql and finish: no schema lookups
+PLAN_TOOL = {"type": "function", "function": {
+    "name": "submit_plan",
+    "description": "Say whether the schema can answer the question, and how.",
+    "parameters": {"type": "object", "properties": {
+        "answerable": {"type": "boolean",
+                       "description": "Whether the schema holds the data the question needs."},
+        "reason": {"type": "string",
+                   "description": "One sentence. If not answerable, name what is missing."},
+        "tables": {"type": "array", "items": {"type": "string"},
+                   "description": "Tables the query needs. Empty if not answerable."},
+        "steps": {"type": "array", "items": {"type": "string"},
+                  "description": "2 to 4 short steps. Empty if not answerable."}},
+        "required": ["answerable", "reason", "tables", "steps"]}}}
+
+
+def version():
+    """Git commit of the code that produced a log, so every run can be traced to it."""
+    try:
+        out = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=str(ROOT),
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        out = ""
+    return out or "unknown"
 
 
 def ensure_db():
@@ -108,6 +134,22 @@ def query(con, sql, limit):
     finally:
         timer.cancel()
     return cols, [list(r) for r in rows[:limit]], len(rows) > limit
+
+
+def load_schema(con):
+    """Every table and its columns in one retrieval: {table: [(column, type), ...]}."""
+    _, rows, _ = query(con, "SELECT table_name, column_name, data_type FROM duckdb_columns() "
+                            "WHERE NOT internal ORDER BY table_name, column_index", 5000)
+    schema = {}
+    for table, column, dtype in rows:
+        schema.setdefault(table, []).append((column, dtype))
+    return schema
+
+
+def schema_text(schema, tables=None, types=False):
+    """One line per table: 'table: column, column, ...'."""
+    return "\n".join("%s: %s" % (t, ", ".join(c + " " + d if types else c for c, d in schema[t]))
+                     for t in (schema if tables is None else tables))
 
 
 def run_tool(con, name, args):
@@ -164,44 +206,83 @@ def run(question, client=None, echo=False):
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     log = Log(run_id, echo)
     started = time.time()
-    tokens = {"input": 0, "output": 0}
+    tokens = {"input": 0, "output": 0, "cached": 0}
     result = {"run_id": run_id, "question": question, "answerable": None, "sql": None,
               "columns": [], "rows": [], "summary": "", "error": None, "steps": 0}
     con = duckdb.connect(str(DB), read_only=True)  # the agent can never change data
 
-    def llm(step, messages, tools=None):
+    def llm(step, messages, tools=None, tool_choice=None):
         t0 = time.time()
-        kwargs = {"tools": tools} if tools else {}
+        kwargs = {}
+        if tools:
+            kwargs["tools"] = tools
+        if tool_choice:
+            kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
         msg = resp.choices[0].message
+        # input tokens the provider served from its prompt cache (a subset of input)
+        cached = getattr(getattr(resp.usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
         tokens["input"] += resp.usage.prompt_tokens
         tokens["output"] += resp.usage.completion_tokens
+        tokens["cached"] += cached
         calls = msg.tool_calls or []
         log.write("llm_call", step=step, ms=int((time.time() - t0) * 1000),
-                  input_tokens=resp.usage.prompt_tokens,
+                  input_tokens=resp.usage.prompt_tokens, cached_tokens=cached,
                   output_tokens=resp.usage.completion_tokens,
                   messages_sent=len(messages), text=msg.content,
                   tool_calls=[c.function.name for c in calls])
         return msg, calls
 
     try:
-        log.write("input", question=question, model=MODEL, system=SYSTEM,
+        system = INSTRUCTIONS[VARIANT]
+        log.write("input", question=question, model=MODEL, system=system,
                   version=version(), variant=VARIANT)
-        messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": question}]
+        tools = TOOLS
+        messages = None  # stays None if the plan step already settles the answer
 
-        if VARIANT != "no_plan":
+        if VARIANT != "baseline":  # one retrieval of the whole schema, done by the program
+            t0 = time.time()
+            schema = load_schema(con)
+            log.write("tool_call", step="schema", tool="load_schema", input={},
+                      output={"tables": len(schema), "columns": sum(map(len, schema.values()))},
+                      ms=int((time.time() - t0) * 1000))
+            tools = QUERY_TOOLS
+
+        if VARIANT in ("gate", "gate_strict"):
+            _, calls = llm("plan", [{"role": "system", "content": system + "\n\nSchema:\n" + schema_text(schema)},
+                                    {"role": "user", "content": question}],
+                           [PLAN_TOOL], {"type": "function", "function": {"name": "submit_plan"}})
+            if not calls:
+                raise RuntimeError("plan step returned no plan")
+            plan = json.loads(calls[0].function.arguments)
+            text = "\n".join("%d. %s" % (i + 1, s) for i, s in enumerate(plan.get("steps") or []))
+            log.write("plan", text=text, answerable=plan.get("answerable"),
+                      reason=plan.get("reason"), tables=plan.get("tables"))
+            if not plan.get("answerable"):
+                result.update(answerable=False, summary=plan.get("reason") or "")
+            else:
+                chosen = [t for t in plan.get("tables") or [] if t in schema]
+                messages = [{"role": "system", "content": SYSTEM_QUERY},
+                            {"role": "user", "content":
+                             "%s\n\nPlan:\n%s\n\nColumns of the tables the plan uses:\n%s\n\n"
+                             "Other tables (columns not shown): %s" % (
+                                 question, text, schema_text(schema, chosen, types=True),
+                                 ", ".join(t for t in schema if t not in chosen))}]
+        else:
+            if VARIANT == "upfront":
+                system += "\n\nSchema:\n" + schema_text(schema, types=True)
+            messages = [{"role": "system", "content": system},
+                        {"role": "user", "content": question}]
             plan, _ = llm("plan", messages + [{"role": "user", "content":
                           "Before using any tool, write a short numbered plan (2 to 4 steps)."}])
             log.write("plan", text=plan.content)
             messages.append({"role": "assistant", "content": plan.content or ""})
             messages.append({"role": "user", "content": "Carry out the plan."})
 
-        done = False
-        seen = {}  # (tool, arguments) -> step where that exact call first ran
+        done = messages is None
         while not done and result["steps"] < MAX_STEPS:
             result["steps"] += 1
-            msg, calls = llm(result["steps"], messages, TOOLS)
+            msg, calls = llm(result["steps"], messages, tools)
             assistant = {"role": "assistant", "content": msg.content or ""}
             if calls:
                 assistant["tool_calls"] = [
@@ -222,15 +303,7 @@ def run(question, client=None, echo=False):
                                       sql=args.get("sql"), summary=args.get("summary", ""))
                         out, done = {"ok": True}, True
                     else:
-                        key = (c.function.name, json.dumps(args, sort_keys=True))
-                        if VARIANT == "guard" and key in seen:
-                            out = {"repeat_of_step": seen[key], "note":
-                                   "You already made this exact call at step %d and its "
-                                   "result is above. It has not changed. Do not repeat it."
-                                   % seen[key]}
-                        else:
-                            out = run_tool(con, c.function.name, args)
-                            seen[key] = result["steps"]
+                        out = run_tool(con, c.function.name, args)
                 except Exception as e:  # tool errors go back to the model, not up
                     out = {"error": "%s: %s" % (type(e).__name__, e)}
                 log.write("tool_call", step=result["steps"], tool=c.function.name,
@@ -256,7 +329,8 @@ def run(question, client=None, echo=False):
                   columns=result["columns"], rows=result["rows"],
                   summary=result["summary"], error=result["error"])
         log.write("summary", seconds=result["seconds"], steps=result["steps"],
-                  input_tokens=tokens["input"], output_tokens=tokens["output"])
+                  input_tokens=tokens["input"], cached_tokens=tokens["cached"],
+                  output_tokens=tokens["output"])
         log.file.close()
     return result
 

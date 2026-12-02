@@ -1,10 +1,14 @@
 """Checks that need no API key: python test_agent.py"""
 import json
+import tempfile
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import agent
 from eval import same_rows
+
+agent.LOGS = Path(tempfile.mkdtemp())  # keep test runs out of the real logs folder
 
 
 def reply(content=None, calls=()):
@@ -52,6 +56,24 @@ def test_not_answerable_and_step_limit():
     assert r["answerable"] is False and r["error"] is None
     r = agent.run("?", FakeClient([reply("plan")] + [reply("thinking")] * agent.MAX_STEPS))
     assert r["error"] and r["steps"] == agent.MAX_STEPS
+
+
+def test_guard_blocks_repeated_call():
+    sql = "SELECT count(*) FROM customer"
+    agent.VARIANT = "guard"
+    try:
+        r = agent.run("?", FakeClient([
+            reply("plan"),
+            reply(calls=[("describe_table", {"table": "store"})]),
+            reply(calls=[("describe_table", {"table": "store"}), ("run_sql", {"sql": sql})]),
+            reply(calls=[("finish", {"answerable": True, "sql": sql, "summary": "ok"})])]))
+    finally:
+        agent.VARIANT = "baseline"
+    calls = [json.loads(line) for line in open(r["log"])]
+    calls = [e for e in calls if e["event"] == "tool_call"]
+    assert "columns" in calls[0]["output"]            # first call runs
+    assert calls[1]["output"]["repeat_of_step"] == 1  # the repeat does not
+    assert calls[2]["output"]["rows"] == [[100000]] and r["rows"] == [[100000]]
 
 
 if __name__ == "__main__":

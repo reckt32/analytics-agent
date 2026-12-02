@@ -2,6 +2,7 @@
 
   python eval.py                 run every question
   python eval.py q02 q13         run only these ids
+  python eval.py all q23 q23     every question, plus q23 twice more ("all" = every id)
   python eval.py --check-gold    run only the gold queries (no model calls)
 """
 import json
@@ -53,8 +54,11 @@ def main():
             print(q["id"], "not answerable" if rows is None else "%d rows %s" % (len(rows), rows[:2]))
         return
 
-    if args:
-        questions = [q for q in questions if q["id"] in args]
+    if args:  # ids may repeat, so a question can be run several times
+        by_id = {q["id"]: q for q in questions}
+        ids = [i for a in args for i in (list(by_id) if a == "all" else [a])]
+        questions = [by_id[i] for i in ids]
+    print("variant %s, code %s, %d runs" % (agent.VARIANT, agent.version(), len(questions)))
     with ThreadPoolExecutor(WORKERS) as pool:
         results = list(pool.map(lambda q: agent.run(q["question"]), questions))
 
@@ -63,6 +67,7 @@ def main():
         ok, why = score(q, r, gold[q["id"]])
         passed += ok
         report.append({"id": q["id"], "tier": q["tier"], "pass": ok, "why": "" if ok else why,
+                       "variant": agent.VARIANT,
                        "run_id": r["run_id"], "steps": r["steps"], "seconds": r["seconds"],
                        "input_tokens": r["tokens"]["input"], "output_tokens": r["tokens"]["output"]})
         print("%s %-4s %-8s %2d steps %6.1fs %7d tok  %s  %s" % (
@@ -72,7 +77,7 @@ def main():
     print("\n%d/%d passed, %d input + %d output tokens" % (
         passed, len(report), sum(x["input_tokens"] for x in report),
         sum(x["output_tokens"] for x in report)))
-    out = agent.LOGS / ("eval-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    out = agent.LOGS / ("eval-" + agent.VARIANT + "-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
     out.write_text(json.dumps(report, indent=1))
     print("report:", out)
 

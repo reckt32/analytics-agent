@@ -42,7 +42,7 @@ Each run writes `logs/<run_id>.jsonl`, one JSON object per line:
 
 ## Scoring
 
-`questions.jsonl` holds 25 questions in four tiers (simple, join, derived, trap)
+`questions.jsonl` holds 30 questions in four tiers (simple, join, derived, trap)
 with a gold query each; trap questions have none and expect "not answerable".
 `eval.py` runs them four at a time, compares result rows to gold (row order and
 column names ignored, numbers rounded to 2 decimals), and writes
@@ -50,6 +50,8 @@ column names ignored, numbers rounded to 2 decimals), and writes
 
 ```bash
 .venv/bin/python eval.py q02 q13        # only these questions
+.venv/bin/python eval.py all q23 q23    # every question, plus q23 twice more
+.venv/bin/python logstats.py            # summarise the eval reports from the run logs
 .venv/bin/python eval.py --check-gold   # run the gold queries, no model calls
 .venv/bin/python test_agent.py          # offline checks, no API key needed
 ```

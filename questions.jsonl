@@ -23,3 +23,8 @@
 {"id": "q23", "tier": "trap", "question": "What is the average customer satisfaction score for each store?", "gold_sql": null}
 {"id": "q24", "tier": "trap", "question": "Which sales employee sold the most in stores in 2001?", "gold_sql": null}
 {"id": "q25", "tier": "trap", "question": "What was the total extended sales price of store sales in 2010? Return one number.", "gold_sql": null}
+{"id": "q26", "tier": "trap", "question": "What is the average product review star rating for each item category?", "gold_sql": null}
+{"id": "q27", "tier": "trap", "question": "How many loyalty points did customers earn in 2001?", "gold_sql": null}
+{"id": "q28", "tier": "trap", "question": "What is the average salary of store managers?", "gold_sql": null}
+{"id": "q29", "tier": "trap", "question": "What was the total extended sales price of sales made through the mobile app in 2001? Return one number.", "gold_sql": null}
+{"id": "q30", "tier": "trap", "question": "Which supplier delivered the most items to warehouses in 2002?", "gold_sql": null}

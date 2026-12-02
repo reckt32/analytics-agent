@@ -9,6 +9,7 @@ output, and the time and tokens spent.
 """
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,9 @@ DB = ROOT / "tpcds.duckdb"
 LOGS = ROOT / "logs"
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
 MAX_STEPS = 12          # LLM turns in the loop before we give up
+# EXPERIMENT (temporary): which candidate fix for the repeated-retrieval loop is on.
+# baseline | no_plan | prompt_rule | guard
+VARIANT = os.environ.get("AGENT_VARIANT", "baseline")
 MAX_ROWS_TO_MODEL = 20  # rows of any query result the model gets to see
 MAX_ROWS_FINAL = 1000   # rows kept for the final answer
 SQL_TIMEOUT_S = 30
@@ -38,6 +42,20 @@ Return exactly the columns the question asks for, in the order asked. \
 When you have the answer, call finish with the one SQL query that produces it. \
 If the database does not contain the data needed, call finish with \
 answerable=false and say why."""
+if VARIANT == "prompt_rule":
+    SYSTEM += (" Never repeat a tool call you have already made in this run; its result is"
+               " still in the conversation. If the schema has no table or column for what"
+               " the question asks, call finish with answerable=false straight away.")
+
+
+def version():
+    """Git commit of the code that produced a log, so every run can be traced to it."""
+    try:
+        out = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=str(ROOT),
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        out = ""
+    return out or "unknown"
 
 TOOLS = [
     {"type": "function", "function": {
@@ -167,17 +185,20 @@ def run(question, client=None, echo=False):
         return msg, calls
 
     try:
-        log.write("input", question=question, model=MODEL, system=SYSTEM)
+        log.write("input", question=question, model=MODEL, system=SYSTEM,
+                  version=version(), variant=VARIANT)
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": question}]
 
-        plan, _ = llm("plan", messages + [{"role": "user", "content":
-                      "Before using any tool, write a short numbered plan (2 to 4 steps)."}])
-        log.write("plan", text=plan.content)
-        messages.append({"role": "assistant", "content": plan.content or ""})
-        messages.append({"role": "user", "content": "Carry out the plan."})
+        if VARIANT != "no_plan":
+            plan, _ = llm("plan", messages + [{"role": "user", "content":
+                          "Before using any tool, write a short numbered plan (2 to 4 steps)."}])
+            log.write("plan", text=plan.content)
+            messages.append({"role": "assistant", "content": plan.content or ""})
+            messages.append({"role": "user", "content": "Carry out the plan."})
 
         done = False
+        seen = {}  # (tool, arguments) -> step where that exact call first ran
         while not done and result["steps"] < MAX_STEPS:
             result["steps"] += 1
             msg, calls = llm(result["steps"], messages, TOOLS)
@@ -201,7 +222,15 @@ def run(question, client=None, echo=False):
                                       sql=args.get("sql"), summary=args.get("summary", ""))
                         out, done = {"ok": True}, True
                     else:
-                        out = run_tool(con, c.function.name, args)
+                        key = (c.function.name, json.dumps(args, sort_keys=True))
+                        if VARIANT == "guard" and key in seen:
+                            out = {"repeat_of_step": seen[key], "note":
+                                   "You already made this exact call at step %d and its "
+                                   "result is above. It has not changed. Do not repeat it."
+                                   % seen[key]}
+                        else:
+                            out = run_tool(con, c.function.name, args)
+                            seen[key] = result["steps"]
                 except Exception as e:  # tool errors go back to the model, not up
                     out = {"error": "%s: %s" % (type(e).__name__, e)}
                 log.write("tool_call", step=result["steps"], tool=c.function.name,

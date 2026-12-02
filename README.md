@@ -19,13 +19,22 @@ Set `OPENAI_MODEL` to change the model (default `gpt-4.1-mini`).
 
 ## How it works
 
-1. **Plan:** one model call writes a short plan.
-2. **Loop:** the model calls tools until it calls `finish`, for at most 12 turns.
-   - `list_tables`, `describe_table`: schema retrieval
+1. **Retrieve:** the program loads the whole schema (24 tables, 425 columns) in
+   one query. No model call.
+2. **Plan:** one model call with no tools except `submit_plan`. It sees every
+   table and column, says whether the question is answerable, and picks the
+   tables it needs. A question the data cannot answer ends here.
+3. **Query:** the model sees only the picked tables' columns and calls tools
+   until it calls `finish`, for at most 12 turns.
    - `run_sql`: read-only query, 30 second timeout, at most 20 rows shown to the model
    - `finish`: the final query, or "not answerable"
-3. **Answer:** the program runs the final query itself, so the answer always
+4. **Answer:** the program runs the final query itself, so the answer always
    matches the query it reports.
+
+Phase 1 (git tag `phase1`) had no retrieve step: the model looked the schema up
+one table at a time with `list_tables` and `describe_table`. On questions the
+data cannot answer it kept looking until the step limit, because it never had a
+complete view. The logs for that are in `logs/`; `logstats.py` summarises them.
 
 ## Logs
 
@@ -33,10 +42,10 @@ Each run writes `logs/<run_id>.jsonl`, one JSON object per line:
 
 | event | what it holds |
 |---|---|
-| `input` | question, model, system prompt |
-| `plan` | the plan text |
-| `llm_call` | step, milliseconds, input and output tokens, tools requested |
-| `tool_call` | tool, input, output, milliseconds |
+| `input` | question, model, system prompt, git commit of the code |
+| `tool_call` | tool, input, output, milliseconds (the schema load is the first one) |
+| `plan` | answerable or not, the reason, the tables picked, the plan steps |
+| `llm_call` | step, milliseconds, input, cached and output tokens, tools requested |
 | `final` | answerable, SQL, result rows, error |
 | `summary` | total seconds, steps, tokens |
 
@@ -51,7 +60,7 @@ column names ignored, numbers rounded to 2 decimals), and writes
 ```bash
 .venv/bin/python eval.py q02 q13        # only these questions
 .venv/bin/python eval.py all q23 q23    # every question, plus q23 twice more
-.venv/bin/python logstats.py            # summarise the eval reports from the run logs
+.venv/bin/python logstats.py            # per-variant summary of every eval report
 .venv/bin/python eval.py --check-gold   # run the gold queries, no model calls
 .venv/bin/python test_agent.py          # offline checks, no API key needed
 ```

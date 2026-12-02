@@ -3,6 +3,12 @@
 Outcome: given a business question about the TPC-DS dataset, return the answer
 and the SQL query that produced it, or say the question is not answerable.
 
+How a run goes:
+  1. Retrieve  the program loads the whole schema in one query (no model call).
+  2. Plan      one model call with no tools to wander with. It sees every table
+               and column, says whether the question is answerable, and picks tables.
+  3. Query     a tool loop (run_sql, finish) that sees only the picked tables.
+
 Every run writes logs/<run_id>.jsonl with the input, plan, each LLM and tool
 call, the final output, and the time and tokens spent.
 """
@@ -27,64 +33,33 @@ if (ROOT / ".env").exists():  # KEY=value lines; real environment variables win
 DB = ROOT / "tpcds.duckdb"
 LOGS = ROOT / "logs"
 MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
-MAX_STEPS = 12          # LLM turns in the loop before we give up
+MAX_STEPS = 12          # LLM turns in the query loop before we give up
 MAX_ROWS_TO_MODEL = 20  # rows of any query result the model gets to see
 MAX_ROWS_FINAL = 1000   # rows kept for the final answer
 SQL_TIMEOUT_S = 30
 
-# EXPERIMENT (temporary): which schema-retrieval design is on.
-#   baseline     Phase 1: the model looks the schema up one table at a time
-#   upfront      the complete schema is in the prompt; no schema tools
-#   gate         a tool-free plan step sees the complete schema, decides whether the
-#                question is answerable and picks tables; the query step sees only those
-#   gate_strict  gate, plus a rule against answering from a merely similar column
-VARIANT = os.environ.get("AGENT_VARIANT", "baseline")
+# EXPERIMENT (temporary): how the run may end.
+#   fixed      finish carries the final SQL text; the program runs it once at the end
+#   validated  finish names a query the agent already ran (query_id), and a result
+#              with no data is not accepted as an answer
+VARIANT = os.environ.get("AGENT_VARIANT", "fixed")
+if VARIANT not in ("fixed", "validated"):
+    sys.exit("unknown AGENT_VARIANT %r; use fixed or validated" % VARIANT)
 
 ROLE = "You answer business questions about a retail database (the TPC-DS dataset) stored in DuckDB. "
-ANSWER_RULES = ("Return exactly the columns the question asks for, in the order asked. "
-                "When you have the answer, call finish with the one SQL query that produces it. "
-                "If the database does not contain the data needed, call finish with "
-                "answerable=false and say why.")
-COMPLETE = "This is the complete schema: every table and every column."
-SYSTEM = ROLE + "Use the tools to inspect the schema and run SQL. " + ANSWER_RULES
-SYSTEM_UPFRONT = ROLE + COMPLETE + " Use run_sql to run queries. " + ANSWER_RULES
-SYSTEM_PLAN = (ROLE + COMPLETE + " Decide whether the question can be answered from it, "
-               "and if so which tables are needed. Call submit_plan.")
-SYSTEM_QUERY = ROLE + "Use run_sql to run queries. " + ANSWER_RULES
-STRICT = (" A similar-sounding column is not enough: if the question asks about something"
-          " (a measure, a sales channel, a kind of person) that no table or column records,"
-          " it is not answerable.")
-INSTRUCTIONS = {"baseline": SYSTEM, "upfront": SYSTEM_UPFRONT,
-                "gate": SYSTEM_PLAN, "gate_strict": SYSTEM_PLAN + STRICT}
-if VARIANT not in INSTRUCTIONS:
-    sys.exit("unknown AGENT_VARIANT %r; use one of %s" % (VARIANT, ", ".join(INSTRUCTIONS)))
+SYSTEM_PLAN = (
+    ROLE + "This is the complete schema: every table and every column. Decide whether the "
+    "question can be answered from it, and if so which tables are needed. Call submit_plan. "
+    "A similar-sounding column is not enough: if the question asks about something (a measure, "
+    "a sales channel, a kind of person) that no table or column records, it is not answerable.")
+SYSTEM_QUERY = (
+    ROLE + "Use run_sql to run queries. Return exactly the columns the question asks for, in "
+    "the order asked. When you have the answer, call finish with "
+    + ("the query_id of the query that produces it. "
+       if VARIANT == "validated" else "the one SQL query that produces it. ")
+    + "If the database does not contain the data needed, call finish with answerable=false "
+    "and say why.")
 
-TOOLS = [
-    {"type": "function", "function": {
-        "name": "list_tables",
-        "description": "List every table with its row count.",
-        "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {
-        "name": "describe_table",
-        "description": "List the columns and types of one table.",
-        "parameters": {"type": "object", "properties": {"table": {"type": "string"}},
-                       "required": ["table"]}}},
-    {"type": "function", "function": {
-        "name": "run_sql",
-        "description": "Run one read-only SQL query. Returns at most "
-                       f"{MAX_ROWS_TO_MODEL} rows.",
-        "parameters": {"type": "object", "properties": {"sql": {"type": "string"}},
-                       "required": ["sql"]}}},
-    {"type": "function", "function": {
-        "name": "finish",
-        "description": "Give the final answer and end the run.",
-        "parameters": {"type": "object", "properties": {
-            "answerable": {"type": "boolean"},
-            "sql": {"type": "string", "description": "Final query; omit if not answerable."},
-            "summary": {"type": "string", "description": "One or two sentences for the user."}},
-            "required": ["answerable", "summary"]}}},
-]
-QUERY_TOOLS = TOOLS[2:]  # run_sql and finish: no schema lookups
 PLAN_TOOL = {"type": "function", "function": {
     "name": "submit_plan",
     "description": "Say whether the schema can answer the question, and how.",
@@ -98,6 +73,26 @@ PLAN_TOOL = {"type": "function", "function": {
         "steps": {"type": "array", "items": {"type": "string"},
                   "description": "2 to 4 short steps. Empty if not answerable."}},
         "required": ["answerable", "reason", "tables", "steps"]}}}
+FINAL_QUERY = ({"query_id": {"type": "integer", "description":
+                             "query_id of the run_sql call whose result is the answer; "
+                             "omit if not answerable."}}
+               if VARIANT == "validated" else
+               {"sql": {"type": "string", "description": "Final query; omit if not answerable."}})
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "run_sql",
+        "description": "Run one read-only SQL query. Returns at most "
+                       f"{MAX_ROWS_TO_MODEL} rows.",
+        "parameters": {"type": "object", "properties": {"sql": {"type": "string"}},
+                       "required": ["sql"]}}},
+    {"type": "function", "function": {
+        "name": "finish",
+        "description": "Give the final answer and end the run.",
+        "parameters": {"type": "object", "properties": dict(
+            {"answerable": {"type": "boolean"}}, **FINAL_QUERY,
+            summary={"type": "string", "description": "One or two sentences for the user."}),
+            "required": ["answerable", "summary"]}}},
+]
 
 
 def version():
@@ -152,20 +147,9 @@ def schema_text(schema, tables=None, types=False):
                      for t in (schema if tables is None else tables))
 
 
-def run_tool(con, name, args):
-    if name == "list_tables":
-        _, rows, _ = query(con, "SELECT table_name, estimated_size FROM duckdb_tables() ORDER BY 1", 100)
-        return {"tables": rows}
-    if name == "describe_table":
-        known = {r[0] for r in query(con, "SELECT table_name FROM duckdb_tables()", 100)[1]}
-        if args.get("table") not in known:  # the name goes into SQL, so check it first
-            return {"error": "unknown table: %r" % args.get("table")}
-        _, rows, _ = query(con, "DESCRIBE " + args["table"], 200)
-        return {"columns": [[r[0], r[1]] for r in rows]}
-    if name == "run_sql":
-        cols, rows, truncated = query(con, args["sql"], MAX_ROWS_TO_MODEL)
-        return {"columns": cols, "rows": rows, "truncated": truncated}
-    return {"error": "unknown tool: " + name}
+def has_data(rows):
+    """False for no rows or only NULLs, e.g. SUM over a year with no sales."""
+    return any(value is not None for row in rows for value in row)
 
 
 class Log:
@@ -186,12 +170,17 @@ class Log:
         self.file.flush()
         if self.echo:  # live view of the same events, for the terminal
             if event == "plan":
-                print("\nPlan:\n" + (fields["text"] or "") + "\n")
+                print("\nPlan: %s\n%s\n" % (
+                    "answerable, using " + ", ".join(fields["tables"] or [])
+                    if fields["answerable"] else "not answerable: " + (fields["reason"] or ""),
+                    fields["text"]))
             elif event == "tool_call":
                 out = fields["output"]
-                shown = fields["input"].get("sql") or fields["input"].get("table") or ""
+                shown = fields["input"].get("sql") or ""
                 note = ("ERROR " + out["error"] if "error" in out else
-                        "%d rows" % len(out["rows"]) if "rows" in out else "ok")
+                        "%d rows" % len(out["rows"]) if "rows" in out else
+                        "%d tables, %d columns" % (out["tables"], out["columns"])
+                        if "tables" in out else "ok")
                 print("  step %s  %s  %s\n          -> %s (%d ms)" % (
                     fields["step"], fields["tool"], " ".join(str(shown).split())[:200],
                     " ".join(note.split())[:200], fields["ms"]))
@@ -211,14 +200,10 @@ def run(question, client=None, echo=False):
               "columns": [], "rows": [], "summary": "", "error": None, "steps": 0}
     con = duckdb.connect(str(DB), read_only=True)  # the agent can never change data
 
-    def llm(step, messages, tools=None, tool_choice=None):
+    def llm(step, messages, tools, tool_choice=None):
         t0 = time.time()
-        kwargs = {}
-        if tools:
-            kwargs["tools"] = tools
-        if tool_choice:
-            kwargs["tool_choice"] = tool_choice
-        resp = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
+        kwargs = {"tool_choice": tool_choice} if tool_choice else {}
+        resp = client.chat.completions.create(model=MODEL, messages=messages, tools=tools, **kwargs)
         msg = resp.choices[0].message
         # input tokens the provider served from its prompt cache (a subset of input)
         cached = getattr(getattr(resp.usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
@@ -234,55 +219,45 @@ def run(question, client=None, echo=False):
         return msg, calls
 
     try:
-        system = INSTRUCTIONS[VARIANT]
-        log.write("input", question=question, model=MODEL, system=system,
+        log.write("input", question=question, model=MODEL, system=SYSTEM_PLAN,
                   version=version(), variant=VARIANT)
-        tools = TOOLS
-        messages = None  # stays None if the plan step already settles the answer
 
-        if VARIANT != "baseline":  # one retrieval of the whole schema, done by the program
-            t0 = time.time()
-            schema = load_schema(con)
-            log.write("tool_call", step="schema", tool="load_schema", input={},
-                      output={"tables": len(schema), "columns": sum(map(len, schema.values()))},
-                      ms=int((time.time() - t0) * 1000))
-            tools = QUERY_TOOLS
+        # 1. Retrieve: the whole schema in one go, by the program. The model never has to
+        #    hunt table by table, so "not found yet" cannot be confused with "not there".
+        t0 = time.time()
+        schema = load_schema(con)
+        log.write("tool_call", step="schema", tool="load_schema", input={},
+                  output={"tables": len(schema), "columns": sum(map(len, schema.values()))},
+                  ms=int((time.time() - t0) * 1000))
 
-        if VARIANT in ("gate", "gate_strict"):
-            _, calls = llm("plan", [{"role": "system", "content": system + "\n\nSchema:\n" + schema_text(schema)},
-                                    {"role": "user", "content": question}],
-                           [PLAN_TOOL], {"type": "function", "function": {"name": "submit_plan"}})
-            if not calls:
-                raise RuntimeError("plan step returned no plan")
-            plan = json.loads(calls[0].function.arguments)
-            text = "\n".join("%d. %s" % (i + 1, s) for i, s in enumerate(plan.get("steps") or []))
-            log.write("plan", text=text, answerable=plan.get("answerable"),
-                      reason=plan.get("reason"), tables=plan.get("tables"))
-            if not plan.get("answerable"):
-                result.update(answerable=False, summary=plan.get("reason") or "")
-            else:
-                chosen = [t for t in plan.get("tables") or [] if t in schema]
-                messages = [{"role": "system", "content": SYSTEM_QUERY},
-                            {"role": "user", "content":
-                             "%s\n\nPlan:\n%s\n\nColumns of the tables the plan uses:\n%s\n\n"
-                             "Other tables (columns not shown): %s" % (
-                                 question, text, schema_text(schema, chosen, types=True),
-                                 ", ".join(t for t in schema if t not in chosen))}]
+        # 2. Plan: one forced decision with every column in view and no other tool.
+        _, calls = llm("plan", [{"role": "system", "content": SYSTEM_PLAN + "\n\nSchema:\n" + schema_text(schema)},
+                                {"role": "user", "content": question}],
+                       [PLAN_TOOL], {"type": "function", "function": {"name": "submit_plan"}})
+        if not calls:
+            raise RuntimeError("plan step returned no plan")
+        plan = json.loads(calls[0].function.arguments)
+        text = "\n".join("%d. %s" % (i + 1, s) for i, s in enumerate(plan.get("steps") or []))
+        log.write("plan", text=text, answerable=plan.get("answerable"),
+                  reason=plan.get("reason"), tables=plan.get("tables"))
+
+        done = not plan.get("answerable")
+        if done:
+            result.update(answerable=False, summary=plan.get("reason") or "")
         else:
-            if VARIANT == "upfront":
-                system += "\n\nSchema:\n" + schema_text(schema, types=True)
-            messages = [{"role": "system", "content": system},
-                        {"role": "user", "content": question}]
-            plan, _ = llm("plan", messages + [{"role": "user", "content":
-                          "Before using any tool, write a short numbered plan (2 to 4 steps)."}])
-            log.write("plan", text=plan.content)
-            messages.append({"role": "assistant", "content": plan.content or ""})
-            messages.append({"role": "user", "content": "Carry out the plan."})
+            # 3. Query: only the chosen tables' columns travel on from here.
+            chosen = [t for t in plan.get("tables") or [] if t in schema]
+            messages = [{"role": "system", "content": SYSTEM_QUERY},
+                        {"role": "user", "content":
+                         "%s\n\nPlan:\n%s\n\nColumns of the tables the plan uses:\n%s\n\n"
+                         "Other tables (columns not shown): %s" % (
+                             question, text, schema_text(schema, chosen, types=True),
+                             ", ".join(t for t in schema if t not in chosen))}]
+        ran = {}  # query_id -> (sql, result had data), for queries that ran without error
 
-        done = messages is None
         while not done and result["steps"] < MAX_STEPS:
             result["steps"] += 1
-            msg, calls = llm(result["steps"], messages, tools)
+            msg, calls = llm(result["steps"], messages, TOOLS)
             assistant = {"role": "assistant", "content": msg.content or ""}
             if calls:
                 assistant["tool_calls"] = [
@@ -298,12 +273,33 @@ def run(question, client=None, echo=False):
                 args = {"raw": c.function.arguments}  # kept only if the JSON is bad
                 try:
                     args = json.loads(c.function.arguments or "{}")
-                    if c.function.name == "finish":
+                    if c.function.name == "run_sql":
+                        cols, rows, truncated = query(con, args["sql"], MAX_ROWS_TO_MODEL)
+                        out = {"columns": cols, "rows": rows, "truncated": truncated}
+                        if VARIANT == "validated":
+                            ran[len(ran) + 1] = (args["sql"], has_data(rows))
+                            out = dict(query_id=len(ran), **out)
+                    elif c.function.name != "finish":
+                        out = {"error": "unknown tool: " + c.function.name}
+                    elif VARIANT == "validated" and args.get("answerable"):
+                        qid = args.get("query_id")
+                        qid = int(qid) if str(qid).isdigit() else None  # tolerate "2"
+                        sql, with_data = ran.get(qid, (None, False))
+                        if sql is None:
+                            out = {"error": "finish needs the query_id of a query you ran with "
+                                            "run_sql in this run. Run the final query first."}
+                        elif not with_data:
+                            out = {"error": "That query returned no data (no rows, or only NULL), "
+                                            "which is not an answer. Fix the query and run it "
+                                            "again, or call finish with answerable=false if the "
+                                            "data is not there."}
+                        else:
+                            result.update(answerable=True, sql=sql, summary=args.get("summary", ""))
+                            out, done = {"ok": True}, True
+                    else:
                         result.update(answerable=bool(args.get("answerable")),
                                       sql=args.get("sql"), summary=args.get("summary", ""))
                         out, done = {"ok": True}, True
-                    else:
-                        out = run_tool(con, c.function.name, args)
                 except Exception as e:  # tool errors go back to the model, not up
                     out = {"error": "%s: %s" % (type(e).__name__, e)}
                 log.write("tool_call", step=result["steps"], tool=c.function.name,

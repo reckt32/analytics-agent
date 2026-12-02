@@ -47,8 +47,12 @@ def main():
     verbose = "-v" in sys.argv
     files = args or sorted(str(p) for p in agent.LOGS.glob("eval-*.json"))
     groups = defaultdict(list)  # (variant, kind of question) -> rows
+    refused = {}                # report file -> [runs that never reached the model, reason]
     for f in files:
         for row in json.load(open(f)):
+            if not row["input_tokens"]:  # no model call at all: says nothing about the agent
+                refused.setdefault(f, [0, row["why"]])[0] += 1
+                continue
             row.update(run_stats(row["run_id"]))
             kind = "trap" if row["tier"] == "trap" else "answerable"
             groups[(row.get("variant", "phase1"), kind)].append(row)
@@ -72,6 +76,8 @@ def main():
             sum(r["untested"] for r in rows), sum(r["empty"] for r in rows)))
     print("\nrepeats: identical tool calls made again in the same run.  untested: answers whose"
           "\nfinal query the agent never ran.  empty: answers with no rows or only NULLs.")
+    for f, (n, why) in refused.items():
+        print("\nnot counted: %d runs in %s made no model call\n  (%s)" % (n, f, why[:150]))
 
 
 if __name__ == "__main__":

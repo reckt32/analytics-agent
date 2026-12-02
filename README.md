@@ -69,17 +69,21 @@ Every number below comes from `logs/` and can be reprinted with `logstats.py`.
 Each design ran the same 46 runs: the 22 answerable questions once and the 8
 trap questions three times. Each run's log records the commit that produced it.
 
-| | Phase 1 (`baseline`) | Bug fix (`fixed`) | Feature (`validated`) |
-|---|---|---|---|
-| Trap questions correct | 6 of 24 | 18 of 24 | 20 of 24 |
-| Runs that ended with no answer | 15 | 0 | 1 |
-| Repeated identical lookups | 84 | 0 | 0 |
-| Answerable questions correct | 21 of 22 | 21 of 22 | 21 of 22 |
-| Answers from a query never run | 5 of 25 | 7 of 28 | 0 of 25 |
-| Empty results given as answers | 0 | 2 | 0 |
-| Runs that crashed | 1 | 0 | 0 |
-| Tokens per trap run | 18,344 | 2,974 | 4,085 |
-| Tokens per answerable run | 3,456 | 4,436 | 4,343 |
+| | Phase 1 (`baseline`) | Bug fix (`fixed`) | Feature (`validated`) | Shipped code (`final`) |
+|---|---|---|---|---|
+| Trap questions correct | 6 of 24 | 18 of 24 | 20 of 24 | 21 of 24 |
+| Runs that ended with no answer | 15 | 0 | 1 | 2 |
+| Repeated identical calls | 84 | 0 | 0 | 2 |
+| Answerable questions correct | 21 of 22 | 21 of 22 | 21 of 22 | 20 of 22 |
+| Answers from a query never run | 5 of 25 | 7 of 28 | 0 of 25 | 0 of 23 |
+| Empty results given as answers | 0 | 2 | 0 | 0 |
+| Runs that crashed | 1 | 0 | 0 | 0 |
+| Tokens per trap run | 18,344 | 2,974 | 4,085 | 6,098 |
+| Tokens per answerable run | 3,456 | 4,436 | 4,343 | 4,224 |
+
+`validated` and `final` are the same design; `final` is the run after the
+experiment switch was removed. Two earlier `final` reports made no model call
+(no credits, then a wrong API key) and are left out by `logstats.py`.
 
 **Bug.** Phase 1 (git tag `phase1`) let the model look the schema up one table
 at a time. On questions the data cannot answer it kept looking until the step
@@ -97,9 +101,12 @@ be a query that ran and returned data.
 ### Known limits
 
 - **Substitution.** Two trap questions still fail often: "mobile app" sales are
-  answered with web sales, and "sales employee" with a ticket number (7 of 18
-  correct across three runs of the new design).
-- **Blank keys.** One question (q16) was off by one in 3 of 10 runs: the query
+  answered with web sales, and "sales employee" with a ticket number (10 of 24
+  correct across four runs of the new design). When the plan step wrongly says
+  "answerable", the query step can still search until the step limit.
+- **Similar columns.** One answerable run summed the list price where the
+  question asked for the sales price (q02).
+- **Blank keys.** One question (q16) was off by one in 4 of 11 runs: the query
   uses `INTERSECT`, which treats two NULL customer ids as equal.
 - **Answer split over two queries.** The feature cost one run: the agent ran two
   queries and named the first, so the answer lacked a column (q21).

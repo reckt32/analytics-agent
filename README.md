@@ -71,10 +71,10 @@ trap questions three times. Each run's log records the commit that produced it.
 
 | | Phase 1 (`baseline`) | Bug fix (`fixed`) | Feature (`validated`) | Shipped code (`final`) |
 |---|---|---|---|---|
-| Trap questions correct | 6 of 24 | 18 of 24 | 20 of 24 | 21 of 24 |
+| Trap runs correct (8 questions x 3 runs) | 6 of 24 | 18 of 24 | 20 of 24 | 21 of 24 |
 | Runs that ended with no answer | 15 | 0 | 1 | 2 |
 | Repeated identical calls | 84 | 0 | 0 | 2 |
-| Answerable questions correct | 21 of 22 | 21 of 22 | 21 of 22 | 20 of 22 |
+| Answerable questions correct (22 questions x 1 run) | 21 of 22 | 21 of 22 | 21 of 22 | 20 of 22 |
 | Answers from a query never run | 5 of 25 | 7 of 28 | 0 of 25 | 0 of 23 |
 | Empty results given as answers | 0 | 2 | 0 | 0 |
 | Runs that crashed | 1 | 0 | 0 | 0 |
@@ -101,8 +101,8 @@ be a query that ran and returned data.
 ### Known limits
 
 - **Substitution.** Two trap questions still fail often: "mobile app" sales are
-  answered with web sales, and "sales employee" with a ticket number (10 of 24
-  correct across four runs of the new design). When the plan step wrongly says
+  answered with web sales, and "sales employee" with a ticket number (10 of
+  those two questions' 24 runs were correct under the new design). When the plan step wrongly says
   "answerable", the query step can still search until the step limit.
 - **Similar columns.** One answerable run summed the list price where the
   question asked for the sales price (q02).
@@ -112,5 +112,5 @@ be a query that ran and returned data.
   queries and named the first, so the answer lacked a column (q21).
 - **Empty is never an answer.** A question whose true answer is "no rows" is
   reported as not answerable.
-- **Results vary between runs.** The same prompts scored 21 of 24 and 18 of 24
-  on trap questions in two runs, so small differences here are noise.
+- **Results vary between runs.** The same prompts scored 21 and then 18 of the
+  24 trap runs, so small differences here are noise.
